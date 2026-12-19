@@ -1,0 +1,29 @@
+# Render Blueprint for the backend API (free plan; sleeps after 15 minutes idle).
+# Values marked sync: false are entered in the Render dashboard, never committed.
+services:
+  - type: web
+    name: document-copilot-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL # Supabase session pooler URL (port 5432)
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS # the Vercel site, e.g. https://document-copilot.vercel.app
+        sync: false
+      - key: DEMO_JWT_SECRET # signs local sign-in tokens
+        generateValue: true
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: EMBEDDING_PROVIDER
+        value: hash
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_LIGHT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_FALLBACK_MODELS
+        value: gemini-3.1-flash-lite,gemini-3.5-flash

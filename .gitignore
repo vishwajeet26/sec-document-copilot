@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Env
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+dist/
+*.local
+
+# Data payloads (corpus can get large)
+data/downloads/
+data/markdown/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Not part of the deployed app: local pgvector build (third-party source and a
+# compiled library), the project report, slides and local editor settings.
+pgvector/
+report/
+presentation/
+.claude/
