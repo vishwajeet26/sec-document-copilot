@@ -39,6 +39,7 @@ def _retry_query(query: str, error: str | None) -> str:
     return (
         f"{query}\n\n"
         f"(Your previous answer was rejected by citation validation: {error} "
+        "Correct it using the passages you already have; search only if evidence is missing. "
         "Copy every excerpt character for character from one contiguous span of the chunk text, "
         "with no paraphrasing and no '...'. Use fewer, shorter excerpts, and drop any claim you "
         "cannot quote exactly.)"
@@ -83,22 +84,21 @@ async def run_turn(
 
     grounded: GroundedAnswer | None = None
     validation = None
-    registry: TurnRegistry | None = None
+    registry = TurnRegistry()
+    status_queue: "asyncio.Queue[tuple[str, str]]" = asyncio.Queue()
+
+    def on_status(stage: str, message: str) -> None:
+        loop.call_soon_threadsafe(status_queue.put_nowait, (stage, message))
+
+    deps = DocumentAgentDeps(
+        retriever=retriever,
+        registry=registry,
+        thread_id=thread_id,
+        user_id=user.id,
+        on_status=on_status,
+    )
 
     for attempt in range(1, MAX_VALIDATION_ATTEMPTS + 1):
-        registry = TurnRegistry()
-        status_queue: "asyncio.Queue[tuple[str, str]]" = asyncio.Queue()
-
-        def on_status(stage: str, message: str) -> None:
-            loop.call_soon_threadsafe(status_queue.put_nowait, (stage, message))
-
-        deps = DocumentAgentDeps(
-            retriever=retriever,
-            registry=registry,
-            thread_id=thread_id,
-            user_id=user.id,
-            on_status=on_status,
-        )
         agent_query = query if validation is None else _retry_query(query, validation.error)
         agent_task = asyncio.create_task(asyncio.to_thread(run_document_agent, agent_query, deps))
 
@@ -128,7 +128,7 @@ async def run_turn(
         ):
             yield event
 
-    if grounded is None or validation is None or registry is None:
+    if grounded is None or validation is None:
         async for event in stream_error("Assistant run failed before producing an answer."):
             yield event
         return

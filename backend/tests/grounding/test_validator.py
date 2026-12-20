@@ -232,3 +232,78 @@ def test_duplicate_citation_numbers_keep_the_first():
     )
     fixed = prune_unreferenced_citations(answer)
     assert [(c.citation_index, c.chunk_id) for c in fixed.citations] == [(1, a)]
+
+
+_TABLE = "Segments | | | \nRevenue |  | $ | 120,810 |  |  | $ | 106,820 | \nCost |  |  | 22,422 | "
+
+
+def _snapped_table_result(excerpt: str):
+    from app.grounding.validator import snap_excerpts_to_source
+
+    chunk = uuid.uuid4()
+    registry = _registry(_passage(chunk, _TABLE))
+    answer = GroundedAnswer(
+        answer="Revenue rose to $120,810 million [1].",
+        citations=[Citation(citation_index=1, chunk_id=chunk, excerpt=excerpt)],
+    )
+    return snap_excerpts_to_source(answer, registry), registry
+
+
+def test_table_excerpt_with_different_cell_layout_is_snapped():
+    for excerpt in ("Revenue | $120,810 | $106,820", "Segments\\nRevenue | $120,810", "Segments\nRevenue\n$\n120,810"):
+        answer, registry = _snapped_table_result(excerpt)
+        assert "Revenue | | $ | 120,810" in answer.citations[0].excerpt
+
+
+def test_table_excerpt_with_wrong_figure_is_not_snapped_by_layout_match():
+    from app.grounding.validator import _same_tokens_span
+
+    assert _same_tokens_span("Revenue | $120,811", _TABLE) is None
+    assert _same_tokens_span("Revenue | $106,820", _TABLE) is None  # skipped a column
+
+
+def test_chunk_id_marker_becomes_citation_number():
+    first, second = uuid.uuid4(), uuid.uuid4()
+    answer = GroundedAnswer(
+        answer=f"Revenue grew [{first}]. Costs fell [{second}, {first}].",
+        citations=[
+            Citation(citation_index=1, chunk_id=first, excerpt="a"),
+            Citation(citation_index=2, chunk_id=second, excerpt="b"),
+        ],
+    )
+    assert prune_unreferenced_citations(answer).answer == "Revenue grew [1]. Costs fell [2][1]."
+
+
+def test_uncited_chunk_id_marker_fails_unless_beside_a_number():
+    cited, uncited = uuid.uuid4(), uuid.uuid4()
+    citations = [Citation(citation_index=1, chunk_id=cited, excerpt="Revenue grew")]
+    registry = _registry(_passage(cited, "Revenue grew."))
+
+    alone = GroundedAnswer(
+        answer=f"Revenue grew [1]. Costs fell [{uncited}].", citations=citations
+    )
+    assert not GroundingValidator().validate_sync(prune_unreferenced_citations(alone), registry).ok
+
+    for markers in (f"[{uncited}][1]", f"[1][{uncited}]"):
+        beside = GroundedAnswer(answer=f"Revenue grew {markers}.", citations=citations)
+        assert prune_unreferenced_citations(beside).answer == "Revenue grew [1]."
+
+
+def test_quote_with_wrong_chunk_id_is_relocated_only_within_the_filing():
+    from app.grounding.validator import snap_excerpts_to_source
+
+    quote = "Components come from a single source."
+    cited = _passage(uuid.uuid4(), "Manufacturing is outsourced to partners abroad.")
+    other_filing = _passage(uuid.uuid4(), quote)
+    answer = GroundedAnswer(
+        answer="Apple relies on single sources [1].",
+        citations=[Citation(citation_index=1, chunk_id=cited.chunk_id, excerpt=quote)],
+    )
+    kept = snap_excerpts_to_source(answer, _registry(cited, other_filing))
+    assert kept.citations[0].chunk_id == cited.chunk_id
+
+    same_filing = other_filing.model_copy(
+        update={"chunk_id": uuid.uuid4(), "document_id": cited.document_id}
+    )
+    moved = snap_excerpts_to_source(answer, _registry(cited, other_filing, same_filing))
+    assert moved.citations[0].chunk_id == same_filing.chunk_id

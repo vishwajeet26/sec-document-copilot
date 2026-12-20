@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from pydantic_ai.messages import ModelMessage
+
 from app.retrieval.retriever import DocumentRetriever
 from app.retrieval.types import RetrievedPassage
 
@@ -35,6 +37,8 @@ class DocumentAgentDeps:
     thread_id: UUID
     user_id: UUID
     on_status: StatusCallback | None = None
+    # Conversation so far this turn, so a retry corrects the answer instead of starting over.
+    message_history: list[ModelMessage] = field(default_factory=list)
 
     def emit_status(self, stage: str, message: str) -> None:
         if self.on_status is not None:

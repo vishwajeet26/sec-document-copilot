@@ -10,12 +10,15 @@ from typing import Protocol
 from pydantic import BaseModel, Field
 
 from app.assistant.deps import TurnRegistry
-from app.assistant.outputs import GroundedAnswer
+from app.assistant.outputs import Citation, GroundedAnswer
 from app.config import settings
 
 _CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
 # Grouped markers such as "[1, 2]" or "[1-3]" that some models write.
 _GROUPED_MARKER_RE = re.compile(r"\[(\d+(?:\s*[,;\u2013-]\s*\d+)+)\]")
+# A chunk ID (or several) used as a marker instead of the citation number.
+_UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+_CHUNK_ID_MARKER_RE = re.compile(rf"\[({_UUID}(?:\s*[,;]\s*{_UUID})*)\]")
 
 _GROUNDING_JUDGE_SYSTEM_PROMPT = """\
 You are a strict grounding validator for SEC filing answers.
@@ -166,18 +169,63 @@ def _closest_source_span(excerpt: str, source: str) -> str | None:
     return span if ratio >= _SNAP_MIN_RATIO else None
 
 
+# Words and figures only: cell separators, and "$" / "%" that sit in their own cells, are layout.
+_TABLE_TOKEN_RE = re.compile(r"[^\s|$%]+")
+
+
+def _same_tokens_span(excerpt: str, source: str) -> str | None:
+    """Source span with exactly the excerpt's words and figures, in order, ignoring table layout."""
+    wanted = _TABLE_TOKEN_RE.findall(excerpt)
+    matches = list(_TABLE_TOKEN_RE.finditer(source))
+    tokens = [match.group() for match in matches]
+    if not wanted:
+        return None
+    for start in range(len(tokens) - len(wanted) + 1):
+        if tokens[start : start + len(wanted)] == wanted:
+            return source[matches[start].start() : matches[start + len(wanted) - 1].end()]
+    return None
+
+
 def _snap_excerpt(excerpt: str, source_text: str) -> str | None:
     """Snap a whole excerpt, or each piece of an elided one ("a ... b"), to exact source text."""
     source = _normalize_ws(source_text)
     pieces = [piece for piece in _ELLIPSIS.split(_normalize_ws(excerpt)) if piece]
     snapped: list[str] = []
     for piece in pieces:
-        span = piece if piece in source else _closest_source_span(piece, source)
+        span = (
+            piece
+            if piece in source
+            else _same_tokens_span(piece, source) or _closest_source_span(piece, source)
+        )
         if span is None:
             return None
         snapped.append(span)
     result = " ... ".join(snapped)
     return result if snapped and is_verbatim(result, source_text) else None
+
+
+def _is_quoted_from(excerpt: str, source_text: str) -> bool:
+    """Word for word, or the same table cells in a different layout."""
+    return is_verbatim(excerpt, source_text) or (
+        _same_tokens_span(_normalize_ws(excerpt), _normalize_ws(source_text)) is not None
+    )
+
+
+def _relocate_to_quoted_chunk(citation: Citation, registry: TurnRegistry) -> Citation:
+    """Point a verbatim quote at the chunk it really came from, within the same filing.
+
+    Filings repeat whole paragraphs from year to year, so a match in another
+    document is not accepted: it could attach the claim to the wrong year.
+    """
+    cited = registry.passages_by_chunk_id.get(citation.chunk_id)
+    if cited is None or _is_quoted_from(citation.excerpt, cited.text):
+        return citation
+    for passage in registry.passages_by_chunk_id.values():
+        if passage.document_id == cited.document_id and _is_quoted_from(
+            citation.excerpt, passage.text
+        ):
+            return citation.model_copy(update={"chunk_id": passage.chunk_id})
+    return citation
 
 
 def snap_excerpts_to_source(answer: GroundedAnswer, registry: TurnRegistry) -> GroundedAnswer:
@@ -190,7 +238,14 @@ def snap_excerpts_to_source(answer: GroundedAnswer, registry: TurnRegistry) -> G
     """
     citations = []
     changed = False
-    for citation in answer.citations:
+    for original in answer.citations:
+        citation = original
+        if "\\n" in citation.excerpt:  # an escaped line break the model typed out
+            citation = citation.model_copy(
+                update={"excerpt": citation.excerpt.replace("\\n", "\n")}
+            )
+        citation = _relocate_to_quoted_chunk(citation, registry)
+        changed = changed or citation is not original
         passage = registry.passages_by_chunk_id.get(citation.chunk_id)
         if passage is not None and not is_verbatim(citation.excerpt, passage.text):
             snapped = _snap_excerpt(citation.excerpt, passage.text)
@@ -221,8 +276,30 @@ def normalize_citation_markers(text: str) -> str:
     return _GROUPED_MARKER_RE.sub(_expand_grouped_marker, text)
 
 
+def _number_chunk_id_markers(answer: GroundedAnswer) -> str:
+    """Rewrite "[<chunk_id>]" as the number of the citation for that chunk.
+
+    Models sometimes mark a claim with the chunk's ID. The ID names the source
+    exactly, so this loses nothing. An ID without a citation is dropped when a
+    numbered marker stands right beside it; otherwise it stays and fails validation.
+    """
+    number_by_id: dict[str, int] = {}
+    for citation in answer.citations:
+        number_by_id.setdefault(str(citation.chunk_id), citation.citation_index)
+
+    def replace(match: re.Match[str]) -> str:
+        ids = re.split(r"\s*[,;]\s*", match.group(1).lower())
+        if any(chunk_id not in number_by_id for chunk_id in ids):
+            return match.group(0)
+        return "".join(f"[{number_by_id[chunk_id]}]" for chunk_id in ids)
+
+    text = _CHUNK_ID_MARKER_RE.sub(replace, answer.answer)
+    text = re.sub(rf"(?<=\d\]){_CHUNK_ID_MARKER_RE.pattern}", "", text)
+    return re.sub(rf"{_CHUNK_ID_MARKER_RE.pattern}(?=\[\d+\])", "", text)
+
+
 def prune_unreferenced_citations(answer: GroundedAnswer) -> GroundedAnswer:
-    normalized = normalize_citation_markers(answer.answer)
+    normalized = normalize_citation_markers(_number_chunk_id_markers(answer))
     if normalized != answer.answer:
         answer = answer.model_copy(update={"answer": normalized})
     marker_indices = _citation_markers(answer.answer)
@@ -307,6 +384,11 @@ class GroundingValidator:
             return ValidationResult(
                 ok=False,
                 error="citation_index values must be unique, 1-based, and contiguous.",
+            )
+
+        if _CHUNK_ID_MARKER_RE.search(answer.answer):
+            return ValidationResult(
+                ok=False, error="Answer uses a chunk_id as a marker; use [n] citation numbers."
             )
 
         marker_indices = _citation_markers(answer.answer)

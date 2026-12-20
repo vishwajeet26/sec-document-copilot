@@ -41,9 +41,10 @@ def _chat_model():
 def get_document_agent():
     global _document_agent
     if _document_agent is None:
-        from pydantic_ai import Agent
+        from pydantic_ai import Agent, Tool
 
         from app.assistant.tools import (
+            offer_within_budget,
             read_chunk,
             read_chunks,
             read_surrounding_chunks,
@@ -55,7 +56,10 @@ def get_document_agent():
             deps_type=DocumentAgentDeps,
             output_type=GroundedAnswer,
             instructions=INSTRUCTIONS,
-            tools=[search_filings, read_chunks, read_chunk, read_surrounding_chunks],
+            tools=[
+                Tool(tool, prepare=offer_within_budget)
+                for tool in (search_filings, read_chunks, read_chunk, read_surrounding_chunks)
+            ],
         )
     return _document_agent
 
@@ -74,6 +78,7 @@ def _run_pydantic_agent(query: str, deps: DocumentAgentDeps) -> GroundedAnswer:
             result = get_document_agent().run_sync(
                 query,
                 deps=deps,
+                message_history=deps.message_history,
                 usage_limits=UsageLimits(request_limit=settings.openai_agent_request_limit),
             )
             break
@@ -83,6 +88,7 @@ def _run_pydantic_agent(query: str, deps: DocumentAgentDeps) -> GroundedAnswer:
             if status not in _TRANSIENT_STATUS or attempt == _TRANSIENT_RETRIES:
                 raise
             time.sleep(5 * 2**attempt)
+    deps.message_history = result.all_messages()
     emit_agent_done(deps)
     return result.output
 

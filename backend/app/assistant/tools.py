@@ -6,7 +6,7 @@ import functools
 import time
 from uuid import UUID
 
-from pydantic_ai import RunContext
+from pydantic_ai import RunContext, ToolDefinition
 
 from app.assistant.deps import DocumentAgentDeps
 from app.assistant.progress import report_progress
@@ -20,6 +20,18 @@ from app.database.documents import (
 from app.database.models import DocumentChunk, SourceDocument
 from app.database.session import get_session
 from app.retrieval.types import RetrievedPassage, SearchFilters, format_passages_for_agent
+
+
+# Every tool result is re-sent with each later model call, so unbounded lookups
+# make a turn slow and exhaust the free tier's tokens-per-minute limit.
+MAX_TOOL_ROUNDS = 3
+
+
+async def offer_within_budget(
+    ctx: RunContext[DocumentAgentDeps], tool_def: ToolDefinition
+) -> ToolDefinition | None:
+    """Withdraw the lookup tools after the last round, so the model has to answer."""
+    return tool_def if ctx.run_step <= MAX_TOOL_ROUNDS else None
 
 
 def _passage_from_chunk(
@@ -161,8 +173,9 @@ async def search_filings(
         form=form,
         fiscal_years=_parse_fiscal_years(fiscal_years),
     )
+    already_shown = set(deps.registry.passages_by_chunk_id)
     deps.registry.register_many(passages)
-    return format_passages_for_agent(passages)
+    return format_passages_for_agent(passages, already_shown=already_shown)
 
 
 async def read_chunk(ctx: RunContext[DocumentAgentDeps], chunk_id: str) -> str:

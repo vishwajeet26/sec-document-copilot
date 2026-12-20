@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date
 from uuid import UUID
 
@@ -55,13 +56,21 @@ def _passage_header(passage: RetrievedPassage) -> str:
     return " · ".join(bits)
 
 
-def format_passages_for_agent(passages: list[RetrievedPassage]) -> str:
-    """Render passages (with optional neighbors) for the LLM tool response."""
+def format_passages_for_agent(
+    passages: list[RetrievedPassage], *, already_shown: Collection[UUID] = ()
+) -> str:
+    """Render passages (with optional neighbors) for the LLM tool response.
+
+    Text the model was already sent this turn is referenced by ID, not repeated.
+    """
     if not passages:
         return "No passages found."
 
     blocks: list[str] = []
     for passage in passages:
+        if passage.chunk_id in already_shown:
+            blocks.append(f"### chunk_id: {passage.chunk_id}\n(text already shown above)")
+            continue
         lines = [
             f"### chunk_id: {passage.chunk_id}",
             _passage_header(passage),
@@ -70,6 +79,8 @@ def format_passages_for_agent(passages: list[RetrievedPassage]) -> str:
             _clip(passage.text, MAX_AGENT_OUTPUT_CHARS),
         ]
         for neighbor in passage.neighbors:
+            if neighbor.chunk_id in already_shown:
+                continue
             role = "before" if neighbor.chunk_index < passage.chunk_index else "after"
             lines += [
                 "",
